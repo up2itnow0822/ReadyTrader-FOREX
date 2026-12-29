@@ -27,17 +27,17 @@ class WebhookManager:
         try:
             requests.post(webhook_url, json=payload, timeout=5)
         except Exception as e:
-            logger.error(f"Webhook delivery failed to Discord: {type(e).__name__}: {e}")
+            logger.error(f"Webhook delivery failed to Discord: {type(e).__name__}")
             # Retry once after 2 seconds
             try:
                 time.sleep(2)
                 requests.post(webhook_url, json=payload, timeout=5)
             except Exception as retry_err:
-                logger.error(f"Webhook retry also failed (Discord): {retry_err}")
+                logger.error(f"Webhook retry also failed (Discord): {type(retry_err).__name__}")
                 dead_letter_path = os.path.join(os.path.dirname(__file__), '../logs/webhook_dead_letter.jsonl')
                 os.makedirs(os.path.dirname(dead_letter_path), exist_ok=True)
                 with open(dead_letter_path, 'a') as f:
-                    f.write(json.dumps({"url": webhook_url, "payload": payload, "error": str(retry_err), "ts": time.time()}) + '\n')
+                    f.write(json.dumps({"channel": "discord", "payload": payload, "error": type(retry_err).__name__, "ts": time.time()}) + '\n')
 
     @staticmethod
     def send_telegram_notification(message: str):
@@ -52,17 +52,17 @@ class WebhookManager:
         try:
             requests.post(url, json=payload, timeout=5)
         except Exception as e:
-            logger.error(f"Webhook delivery failed to Telegram: {type(e).__name__}: {e}")
+            logger.error(f"Webhook delivery failed to Telegram: {type(e).__name__}")
             # Retry once after 2 seconds
             try:
                 time.sleep(2)
                 requests.post(url, json=payload, timeout=5)
             except Exception as retry_err:
-                logger.error(f"Webhook retry also failed (Telegram): {retry_err}")
+                logger.error(f"Webhook retry also failed (Telegram): {type(retry_err).__name__}")
                 dead_letter_path = os.path.join(os.path.dirname(__file__), '../logs/webhook_dead_letter.jsonl')
                 os.makedirs(os.path.dirname(dead_letter_path), exist_ok=True)
                 with open(dead_letter_path, 'a') as f:
-                    f.write(json.dumps({"url": url, "payload": payload, "error": str(retry_err), "ts": time.time()}) + '\n')
+                    f.write(json.dumps({"channel": "telegram", "payload": payload, "error": type(retry_err).__name__, "ts": time.time()}) + '\n')
 
     @classmethod
     def notify_approval_required(cls, kind: str, amount: float, symbol: str, request_id: str):

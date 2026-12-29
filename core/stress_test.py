@@ -7,72 +7,14 @@ from typing import Any, Dict, List, Tuple
 
 import pandas as pd
 import ta
-from RestrictedPython import compile_restricted, safe_globals, utility_builtins
 
+from core.strategy_sandbox import StrategySandboxError, candles_from_frame, run_strategy_isolated
 from marketdata.synthetic import generate_synthetic_ohlcv
-
-
-def _compile_strategy(strategy_code: str):
-    """
-    Compile user strategy code in a RestrictedPython environment.
-
-    Contract:
-    - Must define: `on_candle(...) -> str` returning one of: buy/sell/hold
-    - May define: `PARAMS = {...}` (used for surfacing recommendations and reporting only)
-    """
-
-    def safe_getattr(obj, name):
-        if name.startswith("_"):
-            raise AttributeError(f"Access to private attribute '{name}' is forbidden")
-        return getattr(obj, name)
-
-    def safe_import(name, *args, **kwargs):
-        whitelist = ["math"]
-        if name in whitelist:
-            return __import__(name, *args, **kwargs)
-        raise ImportError(f"Importing '{name}' is forbidden.")
-
-    def safe_getitem(obj, key):
-        # Restrict access to "private" dict keys by convention.
-        if isinstance(key, str) and key.startswith("_"):
-            raise KeyError("Access to private keys is forbidden")
-        return obj[key]
-
-    def safe_setitem(obj, key, value):
-        if isinstance(key, str) and key.startswith("_"):
-            raise KeyError("Access to private keys is forbidden")
-        obj[key] = value
-        return value
-
-    global_scope = safe_globals.copy()
-    global_scope.update(utility_builtins)
-    global_scope["__builtins__"]["__import__"] = safe_import
-    global_scope["_getattr_"] = safe_getattr
-    global_scope["_getitem_"] = safe_getitem
-    global_scope["_setitem_"] = safe_setitem
-    global_scope["_getiter_"] = iter
-    global_scope["pd"] = pd
-    global_scope["ta"] = ta
-
-    byte_code = compile_restricted(strategy_code, "<strategy>", "exec")
-    # RestrictedPython sandbox: exec is required to evaluate user strategy code safely.
-    # Use the same dict for globals+locals so top-level definitions (e.g., PARAMS) are visible to on_candle().
-    exec(byte_code, global_scope, global_scope)  # nosec B102
-
-    on_candle = global_scope.get("on_candle")
-    if not on_candle:
-        raise ValueError("Strategy code must define on_candle(...)")
-
-    params = global_scope.get("PARAMS")
-    if params is not None and not isinstance(params, dict):
-        params = None
-
-    return on_candle, params or {}
 
 
 def _compute_equity_curve(
     df: pd.DataFrame,
-    on_candle,
+    actions: List[Any],
     *,
     initial_capital: float = 10_000.0,
 ) -> Tuple[List[float], List[Dict[str, Any]]]:
@@ -83,11 +25,9 @@ def _compute_equity_curve(
     capital = float(initial_capital)
     position = 0.0
     trades: List[Dict[str, Any]] = []
-    state: Dict[str, Any] = {}
-
     equity_curve: List[float] = []
 
-    for i, row in df.iterrows():
+    for i, (_, row) in enumerate(df.iterrows()):
         price = float(row["close"])
         rsi = row.get("rsi")
         if pd.isna(rsi):
@@ -95,10 +35,8 @@ def _compute_equity_curve(
             equity_curve.append(float(equity))
             continue
 
-        try:
-            action = on_candle(price, float(rsi), state)
-        except Exception as e:
-            raise RuntimeError(f"Strategy runtime error at row {i}: {e}")
+        # Strategy decision computed earlier in the isolated child process
+        action = actions[i]
 
         if action == "buy" and capital > 0:
             qty = capital / price
@@ -171,11 +109,10 @@ def run_synthetic_stress_test(
     # Deterministic per-scenario seeds
     seeds = [master_seed + i for i in range(scenarios)]
 
-    on_candle, strategy_params = _compile_strategy(strategy_code)
-
-    results: List[ScenarioResult] = []
-    worst_by_dd: List[ScenarioResult] = []
-
+    # Build every scenario first, then run the strategy once in an isolated child process.
+    # No pandas/ta module objects are exposed to strategy code; it receives plain precomputed
+    # candle data, and the child has a minimal environment and no network.
+    frames: List[Tuple[Dict[str, Any], pd.DataFrame]] = []
     for s in seeds:
         gen = generate_synthetic_ohlcv(
             seed=s,
@@ -192,8 +129,34 @@ def run_synthetic_stress_test(
         df["rsi"] = ta.momentum.rsi(df["close"], window=14)
         df["sma_20"] = ta.trend.sma_indicator(df["close"], window=20)
         df["sma_50"] = ta.trend.sma_indicator(df["close"], window=50)
+        frames.append((gen, df))
 
-        equity, trades = _compute_equity_curve(df, on_candle, initial_capital=initial_capital)
+    cols = ["timestamp", "open", "high", "low", "close", "volume", "rsi", "sma_20", "sma_50"]
+    try:
+        outcome = run_strategy_isolated(strategy_code, [candles_from_frame(df, cols) for _, df in frames])
+    except StrategySandboxError as e:
+        if e.kind == "runtime":
+            raise RuntimeError(f"Strategy runtime error at row {e.index}: {e}") from None
+        if e.kind == "missing":
+            raise ValueError("Strategy code must define on_candle(...)") from None
+        raise ValueError(f"Strategy error: {e}") from None
+    strategy_params = outcome["params"]
+    actions_by_seed = {s: outcome["results"][n] for n, s in enumerate(seeds)}
+
+    results: List[ScenarioResult] = []
+    worst_by_dd: List[ScenarioResult] = []
+
+    for (gen, df), s in zip(frames, seeds):
+        gen = generate_synthetic_ohlcv(
+            seed=s,
+            length=length,
+            timeframe=timeframe,
+            start_price=start_price,
+            base_vol=base_vol,
+            black_swan_prob=black_swan_prob,
+            parabolic_prob=parabolic_prob,
+        )
+        equity, trades = _compute_equity_curve(df, actions_by_seed[s], initial_capital=initial_capital)
         fr = _final_return(equity, initial_capital)
         dd = _max_drawdown(equity)
         sr = ScenarioResult(seed=s, final_return=fr, max_drawdown=dd, trades=len(trades), meta=gen["meta"])
@@ -276,7 +239,7 @@ def run_synthetic_stress_test(
         df["rsi"] = ta.momentum.rsi(df["close"], window=14)
         df["sma_20"] = ta.trend.sma_indicator(df["close"], window=20)
         df["sma_50"] = ta.trend.sma_indicator(df["close"], window=50)
-        equity, trades_log = _compute_equity_curve(df, on_candle, initial_capital=initial_capital)
+        equity, trades_log = _compute_equity_curve(df, actions_by_seed[replay_seed], initial_capital=initial_capital)
         eq_df = pd.DataFrame(
             {
                 "timestamp": df["timestamp"],

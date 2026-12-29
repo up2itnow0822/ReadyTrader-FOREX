@@ -208,7 +208,7 @@ def get_market_news() -> str:
         note = data.get("Information") or data.get("Note") or data.get("Error Message") or "no feed in the response"
         return Unavailable(f"Error: Alpha Vantage returned no news: {note}")
     except Exception as e:
-        return Unavailable(f"Error fetching news: {str(e)}")
+        return Unavailable(f"Error fetching news: {type(e).__name__}")
 
 
 def _read_feed(url: str):

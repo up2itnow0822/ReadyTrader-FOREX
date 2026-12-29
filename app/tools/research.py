@@ -94,6 +94,9 @@ def register_research_tools(mcp: FastMCP):
         imports such as os are refused. A strategy that fails to compile or raises returns ok:false
         with code backtest_error.
         """
+        limited = _rate_limit("run_backtest_simulation")
+        if limited:
+            return limited
         try:
             result = global_container.backtest_engine.run(strategy_code, symbol, timeframe)
         except Exception as e:
@@ -109,6 +112,9 @@ def register_research_tools(mcp: FastMCP):
         injects trending, ranging and volatile regimes, crashes and blow-off tops. Returns metrics,
         replay seeds, artifacts and recommendations (see the README for config_json).
         """
+        limited = _rate_limit("run_synthetic_stress_test")
+        if limited:
+            return limited
         try:
             config = json.loads(config_json or "{}")
             result = _run_stress(strategy_code=strategy_code, config=config)
