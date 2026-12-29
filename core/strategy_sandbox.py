@@ -164,12 +164,7 @@ def _apply_limits(cpu_seconds: int) -> None:
 
 def _build_scope(candles: List[Dict[str, Any]], scenarios: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
     from RestrictedPython import safe_globals, utility_builtins
-
-    def safe_getattr(obj, name):
-        """Allow access to attributes that don't start with underscore."""
-        if name.startswith("_"):
-            raise AttributeError(f"Access to private attribute '{name}' is forbidden")
-        return getattr(obj, name)
+    from RestrictedPython.Guards import safer_getattr
 
     def safe_import(name, *args, **kwargs):
         """Restrict imports to a whitelist."""
@@ -193,7 +188,7 @@ def _build_scope(candles: List[Dict[str, Any]], scenarios: List[List[Dict[str, A
     global_scope.update(utility_builtins)
     global_scope["__builtins__"] = dict(global_scope["__builtins__"])
     global_scope["__builtins__"]["__import__"] = safe_import
-    global_scope["_getattr_"] = safe_getattr
+    global_scope["_getattr_"] = safer_getattr
     global_scope["_getitem_"] = safe_getitem
     global_scope["_setitem_"] = safe_setitem
     global_scope["_getiter_"] = iter

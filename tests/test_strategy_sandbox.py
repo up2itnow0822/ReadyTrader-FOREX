@@ -179,3 +179,64 @@ def test_market_news_error_does_not_include_request_text(monkeypatch):
     res = core.get_market_news()
     assert marker not in str(res)
     assert "ConnectionError" in str(res)
+
+
+FORMAT_TRAVERSAL_PROBES = [
+    """ "{0.__func__.__globals__[_os].environ}".format(random.randint) """.strip(),
+    """ "{0.__globals__[__builtins__][__import__]}".format(on_candle) """.strip(),
+    """ "{0.__class__.__mro__}".format(1) """.strip(),
+    """ "{fn.__func__.__globals__[_os].environ}".format_map({'fn': random.randint}) """.strip(),
+    """ "{fn.__globals__[__builtins__][__import__]}".format_map({'fn': on_candle}) """.strip(),
+    """ "{value.__class__.__mro__}".format_map({'value': 1}) """.strip(),
+    """ str.format("{0.__globals__}", on_candle) """.strip(),
+]
+
+
+def _format_strategy(probe, phase):
+    strategy = HOLD
+    if phase == "top-level":
+        return strategy + "leak = " + probe + "\n"
+    return "def on_candle(close, rsi, state):\n    leak = " + probe + "\n    return 'hold'\n"
+
+
+def _assert_format_refused(result):
+
+    text = str(result)
+    assert "format*() methods of" in text, text
+    assert "environ(" not in text
+    assert "PYTHONDONTWRITEBYTECODE" not in text
+    assert "<function" not in text and "<class" not in text
+    assert "dummy-marker-value" not in text
+
+
+@pytest.mark.parametrize("phase", ["top-level", "on_candle"])
+@pytest.mark.parametrize("probe", FORMAT_TRAVERSAL_PROBES)
+def test_format_traversal_is_refused(engine, monkeypatch, probe, phase):
+    from core.strategy_sandbox import StrategySandboxError
+
+    marker = "dummy-marker-value"
+    monkeypatch.setenv("DUMMY_BROKER_API_KEY", marker)
+    code = _format_strategy(probe, phase)
+    expected_kind = "compile" if phase == "top-level" else "runtime"
+
+    with pytest.raises(StrategySandboxError) as direct:
+        run_strategy_isolated(code, [[{"close": 100.0, "rsi": 50.0}]])
+    assert direct.value.kind == expected_kind
+    _assert_format_refused(direct.value)
+
+    result = engine.run(code, "TEST")
+    assert "error" in result, result
+    _assert_format_refused(result)
+
+    with pytest.raises((ValueError, RuntimeError)) as stress:
+        run_synthetic_stress_test(strategy_code=code, config={"scenarios": 1, "length": 60})
+    _assert_format_refused(stress.value)
+
+
+def test_private_attribute_access_still_refused(engine):
+    for code in (
+        "def on_candle(close, rsi, state):\n    return close.__class__\n",
+        "def on_candle(close, rsi, state):\n    return state._missing\n",
+    ):
+        result = engine.run(code, "TEST")
+        assert "error" in result, result
