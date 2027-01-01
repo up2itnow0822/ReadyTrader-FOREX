@@ -325,6 +325,10 @@ async def get_portfolio():
 
 app.include_router(operator_api)
 
+from core.strategy_sandbox import harden_process  # noqa: E402
+
+harden_process()
+
 
 if __name__ == "__main__":
     import uvicorn

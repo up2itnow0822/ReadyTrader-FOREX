@@ -2,8 +2,8 @@ from typing import Any, Dict
 
 import pandas as pd
 import ta
-from RestrictedPython import compile_restricted, safe_globals, utility_builtins
 
+from core.strategy_sandbox import StrategySandboxError, candles_from_frame, run_strategy_isolated
 from marketdata.exchange_provider import ExchangeProvider
 
 
@@ -41,67 +41,30 @@ class BacktestEngine:
             df["sma_20"] = ta.trend.sma_indicator(df["close"], window=20)
             df["sma_50"] = ta.trend.sma_indicator(df["close"], window=50)
 
-            # 3. Prepare Runtime Context
-
-            # Define safe access policy
-            def safe_getattr(obj, name):
-                """Allow access to attributes that don't start with underscore."""
-                if name.startswith("_"):
-                    raise AttributeError(f"Access to private attribute '{name}' is forbidden")
-                return getattr(obj, name)
-
-            def safe_import(name, *args, **kwargs):
-                """Restrict imports to a whitelist."""
-                whitelist = ["math"]
-                if name in whitelist:
-                    return __import__(name, *args, **kwargs)
-                raise ImportError(f"Importing '{name}' is forbidden.")
-
-            def safe_getitem(obj, key):
-                if isinstance(key, str) and key.startswith("_"):
-                    raise KeyError("Access to private keys is forbidden")
-                return obj[key]
-
-            def safe_setitem(obj, key, value):
-                if isinstance(key, str) and key.startswith("_"):
-                    raise KeyError("Access to private keys is forbidden")
-                obj[key] = value
-                return value
-
-            # Construct safe global execution environment
-            global_scope = safe_globals.copy()
-            global_scope.update(utility_builtins)
-            global_scope["__builtins__"]["__import__"] = safe_import
-            global_scope["_getattr_"] = safe_getattr
-            global_scope["_getitem_"] = safe_getitem
-            global_scope["_setitem_"] = safe_setitem
-            global_scope["_getiter_"] = iter
-
-            # Expose specific libraries safely (User must not use internal _methods)
-            global_scope["pd"] = pd
-            global_scope["ta"] = ta
-
-            # Execute the user's strategy definition securely
+            # 3. Run the strategy in an isolated child process.
+            # No pandas/ta module objects are exposed to strategy code; it receives plain
+            # precomputed candle data, and the child has a minimal environment and no network.
+            candles = candles_from_frame(
+                df, ["timestamp", "open", "high", "low", "close", "volume", "rsi", "sma_20", "sma_50"]
+            )
             try:
-                byte_code = compile_restricted(strategy_code, "<inline>", "exec")
-                # RestrictedPython sandbox: exec is required to evaluate user strategy code safely.
-                # Use the same dict for globals+locals so top-level vars are visible inside on_candle().
-                exec(byte_code, global_scope, global_scope)  # nosec B102
-            except Exception as e:
-                return {"error": f"Strategy Compilation Error: {str(e)}"}
-
-            if "on_candle" not in global_scope:
-                return {"error": "Strategy code must define 'def on_candle(close, rsi, state):' or similar"}
-
-            on_candle = global_scope["on_candle"]
+                outcome = run_strategy_isolated(strategy_code, [candles])
+            except StrategySandboxError as e:
+                if e.kind == "compile":
+                    return {"error": f"Strategy Compilation Error: {str(e)}"}
+                if e.kind == "missing":
+                    return {"error": "Strategy code must define 'def on_candle(close, rsi, state):' or similar"}
+                if e.kind == "runtime":
+                    return {"error": f"Runtime error in strategy at row {e.index}: {str(e)}"}
+                return {"error": f"Strategy sandbox error: {str(e)}"}
+            actions = outcome["results"][0]
 
             # 4. Simulation Loop
             capital = initial_capital
             position = 0.0  # Amount of asset
             trades = []
-            state = {}  # Persistent state for the strategy
 
-            for i, row in df.iterrows():
+            for i, (_, row) in enumerate(df.iterrows()):
                 # Provide simple inputs for Phase 4 proof
                 current_price = row["close"]
                 rsi = row["rsi"]
@@ -110,12 +73,8 @@ class BacktestEngine:
                 if pd.isna(rsi):
                     continue
 
-                # Call Strategy
-                try:
-                    # Signature: on_candle(price, rsi, state) -> action
-                    action = on_candle(current_price, rsi, state)
-                except Exception as e:
-                    return {"error": f"Runtime error in strategy at row {i}: {str(e)}"}
+                # Strategy decision computed in the isolated child process
+                action = actions[i]
 
                 # Execute Logic (Simple)
                 if action == "buy" and capital > 0:
