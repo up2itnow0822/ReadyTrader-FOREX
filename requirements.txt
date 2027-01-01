@@ -12,7 +12,7 @@ ta==0.11.0
 tweepy==4.16.0
 praw==7.8.1
 newsapi-python==0.2.7
-RestrictedPython==8.1
+RestrictedPython==8.5
 websockets==15.0.1
 feedparser==6.0.11
 fastapi>=0.115.6
