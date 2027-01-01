@@ -1,5 +1,8 @@
 import json
+import threading
+import weakref
 from typing import Any, Dict, Optional
+from uuid import uuid4
 
 from fastmcp import FastMCP
 
@@ -23,13 +26,25 @@ SANDBOX_RATE_LIMIT = 10
 SANDBOX_RATE_WINDOW_SECONDS = 60
 
 
+_SESSION_IDS: "weakref.WeakKeyDictionary[Any, str]" = weakref.WeakKeyDictionary()
+_SESSION_IDS_LOCK = threading.Lock()
+
+
 def _rate_limit_key(tool_name: str) -> str:
+    # Identity comes only from the server-side session object. Request metadata
+    # and headers are caller-controlled and never select a rate-limit bucket.
     try:
         from fastmcp.server.dependencies import get_context
 
         ctx = get_context()
-        caller = getattr(ctx, "client_id", None) or getattr(ctx, "session_id", None)
-        if caller:
+        request_context = ctx.request_context
+        session = request_context.session if request_context is not None else None
+        if session is not None:
+            with _SESSION_IDS_LOCK:
+                caller = _SESSION_IDS.get(session)
+                if caller is None:
+                    caller = str(uuid4())
+                    _SESSION_IDS[session] = caller
             return f"tool:{tool_name}:caller:{caller}"
     except Exception:  # noqa: BLE001
         return f"tool:{tool_name}"
@@ -37,7 +52,7 @@ def _rate_limit_key(tool_name: str) -> str:
 
 
 def _rate_limit(tool_name: str) -> Optional[str]:
-    # Per-caller rate limit where MCP context exposes client/session id; falls back to global key.
+    # Per-caller rate limit keyed on the server-side session; falls back to the global key.
     try:
         global_container.rate_limiter.check(
             key=_rate_limit_key(tool_name),
