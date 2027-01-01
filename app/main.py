@@ -12,6 +12,9 @@ from app.tools.execution import register_execution_tools  # noqa: E402
 from app.tools.market_data import register_market_tools  # noqa: E402
 from app.tools.research import register_research_tools  # noqa: E402
 from app.tools.trading import register_trading_tools  # noqa: E402
+from core.strategy_sandbox import harden_process  # noqa: E402
+
+harden_process()
 
 # Initialize FastMCP server
 mcp = FastMCP("ReadyTrader-FOREX")

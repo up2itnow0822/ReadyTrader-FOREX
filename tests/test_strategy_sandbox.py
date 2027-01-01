@@ -37,8 +37,8 @@ def engine():
 
 def test_benign_strategy_still_runs_and_sees_plain_data(engine):
     code = """
-seen = candles[0]['close'] > 0 and len(indicators['rsi']) == len(candles)
 def on_candle(close, rsi, state):
+    seen = candles[0]['close'] > 0 and len(indicators['rsi']) == len(candles)
     if not seen:
         raise ValueError('plain data missing')
     return 'buy' if rsi < 50 else 'sell'
@@ -138,14 +138,14 @@ def test_strategy_runs_in_a_separate_process(monkeypatch):
     import core.strategy_sandbox as sb
 
     seen = {}
-    real = sb.subprocess.run
+    real = sb.subprocess.Popen
 
     def spy(*a, **k):
         seen["env"] = k.get("env")
         seen["cmd"] = a[0]
         return real(*a, **k)
 
-    monkeypatch.setattr(sb.subprocess, "run", spy)
+    monkeypatch.setattr(sb.subprocess, "Popen", spy)
     monkeypatch.setenv("DUMMY_BROKER_API_KEY", "dummy-marker-value")
     out = run_strategy_isolated(HOLD, [[]])
     assert out["ok"] is True

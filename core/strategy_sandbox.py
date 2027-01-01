@@ -4,39 +4,82 @@ Strategy code used to run in the server process with the pd and ta modules in it
 globals. pd.io.common.os reaches the real os module, so that was a sandbox escape.
 Now:
 
-* no module objects are placed in the strategy globals; the strategy receives plain
-  precomputed data instead (candles: a list of dicts of OHLCV plus the precomputed
-  rsi, sma_20 and sma_50 columns; indicators: the same columns as lists);
-* the RestrictedPython guards are unchanged;
-* the strategy is compiled, executed and called once per candle inside a child process
-  started with python -I. The child gets a minimal environment (PATH, locale, TZ and
-  the Windows system variables only), so no keys or tokens from the server environment
-  are visible to it. Before any strategy code runs, the child blocks socket creation and
-  connections, applies CPU, address-space and file-size limits, and sends its own stdout
-  to stderr so strategy print calls cannot corrupt the result.
+* no module objects are placed in the strategy globals; before each ``on_candle`` call,
+  the harness exposes read-only per-step views (tuples of read-only mappings) holding
+  history up to and including index ``i`` only, preventing look-ahead;
+* the RestrictedPython guards (including ``safer_getattr``) enforce attribute, format and
+  Formatter restrictions;
+* the strategy is compiled, executed and called once per candle inside a dedicated
+  minimal child runner script started with ``python -I`` in an empty temporary directory.
+  The child gets a scrubbed environment (PATH, locale, TZ and Windows system variables
+  only), so no keys or tokens from the server environment are visible to it. Before any
+  strategy code runs, the child blocks socket creation and connections, applies CPU,
+  address-space, file-size and core-dump limits, and sends its own stdout to stderr so
+  strategy print calls cannot corrupt the result;
+* concurrency is bounded to at most 2 concurrent sandbox runs, child stdout is read
+  incrementally up to ``MAX_OUTPUT_BYTES`` (killing the child's process group on
+  overflow), and child stderr is capped at 64 KB.
 
-Limits: the network block is a Python-level monkeypatch, not an OS network namespace, so
-it holds only while the RestrictedPython guards hold. The child runs as the same OS user
-and can still read files the user can read if the guards were bypassed. Wall-clock time is
-bounded by a parent-side timeout that kills the child.
+Limits: this is NOT full OS isolation (uid/namespace/nsjail). The network block is a
+Python-level monkeypatch, and the child runs as the same OS user. A guard bypass can
+still read any file the server user can read, ``.env`` included, until OS isolation
+lands. On Linux, ``harden_process()`` sets ``PR_SET_DUMPABLE=0`` at server start to
+block ``/proc/<ppid>/environ`` reads across the child boundary. Wall-clock time is
+bounded by a parent-side timeout that kills the child's process group.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
-import subprocess  # nosec B404 - runs this interpreter on the fixed sandbox runner script
+import signal
+import subprocess  # nosec B404 - runs this interpreter on the fixed minimal runner script
 import sys
+import tempfile
+import threading
 from typing import Any, Dict, List, Optional, Sequence
+
+
+def _load_runner_module():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_sandbox_runner.py")
+    spec = importlib.util.spec_from_file_location("core._sandbox_runner", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_RUNNER_MOD = _load_runner_module()
+_block_network = _RUNNER_MOD._block_network
+_build_scope = _RUNNER_MOD._build_scope
+
+__all__ = [
+    "DEFAULT_TIMEOUT_SECONDS",
+    "MAX_CONCURRENT_RUNS",
+    "MAX_OUTPUT_BYTES",
+    "MAX_STDERR_BYTES",
+    "RUNNER_SCRIPT",
+    "StrategySandboxError",
+    "_block_network",
+    "_build_scope",
+    "candles_from_frame",
+    "child_environment",
+    "harden_process",
+    "run_strategy_isolated",
+    "run_stress_strategy_isolated",
+]
 
 DEFAULT_TIMEOUT_SECONDS = 120.0
 MAX_OUTPUT_BYTES = 8 * 1024 * 1024
-_CHILD_MEMORY_BYTES = 1024 * 1024 * 1024
-_CHILD_FILE_BYTES = 1024 * 1024
+MAX_STDERR_BYTES = 64 * 1024
+MAX_CONCURRENT_RUNS = 2
 _ENV_ALLOWLIST = ("PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "TZ", "SYSTEMROOT", "WINDIR")
 
-_PLAIN_TYPES = (str, int, float, bool, type(None))
+RUNNER_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_sandbox_runner.py")
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SANDBOX_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_RUNS)
 
 
 class StrategySandboxError(Exception):
@@ -46,6 +89,23 @@ class StrategySandboxError(Exception):
         super().__init__(message)
         self.kind = kind  # "compile" | "missing" | "runtime" | "sandbox"
         self.index = index
+
+
+def harden_process() -> bool:
+    """Disable core dumps and /proc/<pid>/environ ptrace access on Linux via prctl(PR_SET_DUMPABLE, 0).
+
+    No-op on non-Linux platforms.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        pr_set_dumpable = 4
+        return int(libc.prctl(pr_set_dumpable, 0, 0, 0, 0)) == 0
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def child_environment() -> Dict[str, str]:
@@ -81,6 +141,137 @@ def candles_from_frame(df: Any, columns: Sequence[str]) -> List[Dict[str, Any]]:
     return rows
 
 
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
+    """Kill the child's entire process group (falls back to proc.kill if killpg unavailable)."""
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _run_runner(payload_obj: Dict[str, Any], *, timeout: float) -> Dict[str, Any]:
+    """Spawn the minimal runner script under the concurrency semaphore with bounded I/O."""
+    payload_bytes = json.dumps(payload_obj).encode("utf-8")
+    cmd = [sys.executable, "-I", RUNNER_SCRIPT]
+    max_stdout = MAX_OUTPUT_BYTES
+    max_stderr = MAX_STDERR_BYTES
+
+    with _SANDBOX_SEMAPHORE:
+        with tempfile.TemporaryDirectory(prefix="rt-sandbox-") as tmpdir:
+            proc = subprocess.Popen(  # nosec B603 - fixed argv, no shell
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=child_environment(),
+                cwd=tmpdir,
+                start_new_session=True,
+            )
+
+            stdout_chunks: List[bytes] = []
+            stderr_buf = bytearray()
+            overflow = threading.Event()
+
+            def _write_stdin() -> None:
+                assert proc.stdin is not None
+                try:
+                    proc.stdin.write(payload_bytes)
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
+            def _read_stdout() -> None:
+                assert proc.stdout is not None
+                total = 0
+                try:
+                    while True:
+                        chunk = proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_stdout:
+                            overflow.set()
+                            _kill_process_group(proc)
+                            break
+                        stdout_chunks.append(chunk)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+
+            def _read_stderr() -> None:
+                assert proc.stderr is not None
+                try:
+                    while True:
+                        chunk = proc.stderr.read(8192)
+                        if not chunk:
+                            break
+                        remaining = max_stderr - len(stderr_buf)
+                        if remaining > 0:
+                            stderr_buf.extend(chunk[:remaining])
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        proc.stderr.close()
+                    except OSError:
+                        pass
+
+            t_in = threading.Thread(target=_write_stdin, daemon=True)
+            t_out = threading.Thread(target=_read_stdout, daemon=True)
+            t_err = threading.Thread(target=_read_stderr, daemon=True)
+            t_in.start()
+            t_out.start()
+            t_err.start()
+
+            timed_out = False
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_process_group(proc)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+
+            t_in.join(timeout=2)
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+
+            if timed_out:
+                raise StrategySandboxError("sandbox", f"Strategy exceeded the {int(timeout)}s time limit") from None
+            if overflow.is_set():
+                raise StrategySandboxError("sandbox", "Strategy sandbox output exceeded the size limit")
+
+            stdout_bytes = b"".join(stdout_chunks)
+            if proc.returncode != 0 or not stdout_bytes:
+                raise StrategySandboxError("sandbox", f"Strategy sandbox exited with status {proc.returncode}")
+            try:
+                out = json.loads(stdout_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                raise StrategySandboxError("sandbox", "Strategy sandbox returned an unreadable result") from None
+            if not out.get("ok"):
+                raise StrategySandboxError(out.get("kind", "sandbox"), str(out.get("error", "strategy failed")), out.get("index"))
+            return out
+
+
 def run_strategy_isolated(
     strategy_code: str,
     scenarios: List[List[Dict[str, Any]]],
@@ -90,180 +281,31 @@ def run_strategy_isolated(
     """Run strategy_code over each scenario in the isolated child.
 
     Returns {"results": [[action or None per candle], ...], "params": {...}}.
-    A None action means the candle was skipped because its rsi is missing.
+    A None action means the candle was skipped because its rsi is missing or returned an invalid action.
     Raises StrategySandboxError on strategy failure, timeout or child failure.
     """
-    payload = json.dumps({"strategy_code": strategy_code, "scenarios": scenarios})
-    cmd = [sys.executable, "-I", os.path.abspath(__file__)]
-    try:
-        proc = subprocess.run(  # nosec B603 - fixed argv, no shell
-            cmd,
-            input=payload,
-            capture_output=True,
-            text=True,
-            env=child_environment(),
-            timeout=timeout,
-            cwd=os.path.dirname(os.path.abspath(__file__)),
-        )
-    except subprocess.TimeoutExpired:
-        raise StrategySandboxError("sandbox", f"Strategy exceeded the {int(timeout)}s time limit") from None
-    if proc.returncode != 0 or not proc.stdout:
-        raise StrategySandboxError("sandbox", f"Strategy sandbox exited with status {proc.returncode}")
-    if len(proc.stdout) > MAX_OUTPUT_BYTES:
-        raise StrategySandboxError("sandbox", "Strategy sandbox output exceeded the size limit")
-    try:
-        out = json.loads(proc.stdout)
-    except ValueError:
-        raise StrategySandboxError("sandbox", "Strategy sandbox returned an unreadable result") from None
-    if not out.get("ok"):
-        raise StrategySandboxError(out.get("kind", "sandbox"), str(out.get("error", "strategy failed")), out.get("index"))
-    return out
+    return _run_runner(
+        {"mode": "scenarios", "strategy_code": strategy_code, "scenarios": scenarios},
+        timeout=timeout,
+    )
 
 
-# --------------------------------------------------------------------------- child side
+def run_stress_strategy_isolated(
+    strategy_code: str,
+    stress_config: Dict[str, Any],
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Generate synthetic scenarios from seeds inside the child and run strategy_code over them.
 
-
-def _block_network() -> None:
-    import socket
-
-    def _denied(*_a: Any, **_k: Any) -> Any:
-        raise OSError("Network access is disabled in the strategy sandbox")
-
-    class _DeniedSocket:
-        def __init__(self, *_a: Any, **_k: Any) -> None:
-            raise OSError("Network access is disabled in the strategy sandbox")
-
-    socket.socket = _DeniedSocket  # type: ignore[misc,assignment]
-    socket.socketpair = _denied  # type: ignore[assignment]
-    socket.create_connection = _denied  # type: ignore[assignment]
-    socket.create_server = _denied  # type: ignore[assignment]
-    socket.getaddrinfo = _denied  # type: ignore[assignment]
-
-
-def _apply_limits(cpu_seconds: int) -> None:
-    try:
-        import resource
-    except ImportError:  # non-POSIX
-        return
-    for name, limit in (
-        ("RLIMIT_CPU", cpu_seconds),
-        ("RLIMIT_AS", _CHILD_MEMORY_BYTES),
-        ("RLIMIT_FSIZE", _CHILD_FILE_BYTES),
-        ("RLIMIT_CORE", 0),
-    ):
-        res = getattr(resource, name, None)
-        if res is None:
-            continue
-        try:
-            soft, hard = resource.getrlimit(res)
-            new_hard = limit if hard == resource.RLIM_INFINITY else min(hard, limit)
-            resource.setrlimit(res, (min(limit, new_hard), new_hard))
-        except (ValueError, OSError):
-            pass
-
-
-def _build_scope(candles: List[Dict[str, Any]], scenarios: List[List[Dict[str, Any]]]) -> Dict[str, Any]:
-    from RestrictedPython import safe_globals, utility_builtins
-    from RestrictedPython.Guards import safer_getattr
-
-    def safe_import(name, *args, **kwargs):
-        """Restrict imports to a whitelist."""
-        whitelist = ["math"]
-        if name in whitelist:
-            return __import__(name, *args, **kwargs)
-        raise ImportError(f"Importing '{name}' is forbidden.")
-
-    def safe_getitem(obj, key):
-        if isinstance(key, str) and key.startswith("_"):
-            raise KeyError("Access to private keys is forbidden")
-        return obj[key]
-
-    def safe_setitem(obj, key, value):
-        if isinstance(key, str) and key.startswith("_"):
-            raise KeyError("Access to private keys is forbidden")
-        obj[key] = value
-        return value
-
-    global_scope = safe_globals.copy()
-    global_scope.update(utility_builtins)
-    global_scope["__builtins__"] = dict(global_scope["__builtins__"])
-    global_scope["__builtins__"]["__import__"] = safe_import
-    global_scope["_getattr_"] = safer_getattr
-    global_scope["_getitem_"] = safe_getitem
-    global_scope["_setitem_"] = safe_setitem
-    global_scope["_getiter_"] = iter
-
-    # Plain precomputed data only; no pandas/ta module objects.
-    global_scope["candles"] = candles
-    global_scope["scenarios"] = scenarios
-    global_scope["indicators"] = {
-        col: [row.get(col) for row in candles] for col in ("rsi", "sma_20", "sma_50")
-    }
-    return global_scope
-
-
-def _child_main() -> int:
-    real_stdout = sys.stdout
-    sys.stdout = sys.stderr  # strategy prints must not corrupt the result channel
-    _block_network()
-    _apply_limits(int(DEFAULT_TIMEOUT_SECONDS))
-
-    def emit(obj: Dict[str, Any]) -> None:
-        real_stdout.write(json.dumps(obj))
-        real_stdout.flush()
-
-    try:
-        request = json.loads(sys.stdin.read())
-        strategy_code = str(request["strategy_code"])
-        scenarios = request.get("scenarios") or [[]]
-    except Exception as e:  # noqa: BLE001
-        emit({"ok": False, "kind": "sandbox", "error": f"bad sandbox request: {type(e).__name__}"})
-        return 0
-
-    from RestrictedPython import compile_restricted
-
-    candles = scenarios[0] if scenarios else []
-    scope = _build_scope(candles, scenarios)
-    try:
-        byte_code = compile_restricted(strategy_code, "<strategy>", "exec")
-        # RestrictedPython sandbox: exec runs caller strategy code under the guards above.
-        exec(byte_code, scope, scope)  # nosec B102
-    except Exception as e:  # noqa: BLE001
-        emit({"ok": False, "kind": "compile", "error": str(e)})
-        return 0
-
-    on_candle = scope.get("on_candle")
-    if not on_candle:
-        emit({"ok": False, "kind": "missing", "error": "Strategy code must define on_candle(...)"})
-        return 0
-
-    results = []
-    for scenario in scenarios:
-        state: Dict[str, Any] = {}
-        actions: List[Any] = []
-        for i, row in enumerate(scenario):
-            rsi = row.get("rsi")
-            if rsi is None:
-                actions.append(None)
-                continue
-            try:
-                action = on_candle(row.get("close"), rsi, state)
-            except Exception as e:  # noqa: BLE001
-                emit({"ok": False, "kind": "runtime", "error": str(e), "index": i})
-                return 0
-            actions.append(action if isinstance(action, _PLAIN_TYPES) else repr(action)[:200])
-        results.append(actions)
-
-    params = scope.get("PARAMS")
-    if not isinstance(params, dict):
-        params = {}
-    try:
-        params = json.loads(json.dumps(params))
-    except (TypeError, ValueError):
-        params = {}
-    emit({"ok": True, "results": results, "params": params})
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(_child_main())
+    Returns {"scenario_summaries": [...], "worst_dd_seed": int | None, "worst_dd_actions": [...], "params": {...}}.
+    """
+    return _run_runner(
+        {
+            "mode": "synthetic_stress",
+            "strategy_code": strategy_code,
+            "repo_root": _REPO_ROOT,
+            "stress_config": stress_config,
+        },
+        timeout=timeout,
+    )

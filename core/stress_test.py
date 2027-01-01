@@ -8,8 +8,11 @@ from typing import Any, Dict, List, Tuple
 import pandas as pd
 import ta
 
-from core.strategy_sandbox import StrategySandboxError, candles_from_frame, run_strategy_isolated
+from core.strategy_sandbox import StrategySandboxError, run_stress_strategy_isolated
 from marketdata.synthetic import generate_synthetic_ohlcv
+
+MAX_SCENARIOS = 500
+MAX_LENGTH = 5000
 
 
 def _compute_equity_curve(
@@ -93,8 +96,8 @@ def run_synthetic_stress_test(
     Runs many synthetic scenarios and aggregates stress metrics.
 
     The returned dict is designed for MCP JSON output:
-    - `summary`: aggregate metrics + worst-case scenarios (seed + events)
-    - `artifacts`: CSV/JSON blobs for replay/debugging (deterministic by seed)
+    - summary: aggregate metrics + worst-case scenarios (seed + events)
+    - artifacts: CSV/JSON blobs for replay/debugging (deterministic by seed)
     """
     master_seed = int(config.get("master_seed", 1))
     scenarios = int(config.get("scenarios", 200))
@@ -106,61 +109,46 @@ def run_synthetic_stress_test(
     black_swan_prob = float(config.get("black_swan_prob", 0.02))
     parabolic_prob = float(config.get("parabolic_prob", 0.02))
 
+    if scenarios < 1 or scenarios > MAX_SCENARIOS:
+        raise ValueError(f"scenarios must be between 1 and {MAX_SCENARIOS}, got {scenarios}")
+    if length < 50 or length > MAX_LENGTH:
+        raise ValueError(f"length must be between 50 and {MAX_LENGTH}, got {length}")
+
     # Deterministic per-scenario seeds
     seeds = [master_seed + i for i in range(scenarios)]
 
-    # Build every scenario first, then run the strategy once in an isolated child process.
-    # No pandas/ta module objects are exposed to strategy code; it receives plain precomputed
-    # candle data, and the child has a minimal environment and no network.
-    frames: List[Tuple[Dict[str, Any], pd.DataFrame]] = []
-    for s in seeds:
-        gen = generate_synthetic_ohlcv(
-            seed=s,
-            length=length,
-            timeframe=timeframe,
-            start_price=start_price,
-            base_vol=base_vol,
-            black_swan_prob=black_swan_prob,
-            parabolic_prob=parabolic_prob,
-        )
-        df = gen["df"]
-        # Indicators aligned with BacktestEngine
-        df = df.copy()
-        df["rsi"] = ta.momentum.rsi(df["close"], window=14)
-        df["sma_20"] = ta.trend.sma_indicator(df["close"], window=20)
-        df["sma_50"] = ta.trend.sma_indicator(df["close"], window=50)
-        frames.append((gen, df))
-
-    cols = ["timestamp", "open", "high", "low", "close", "volume", "rsi", "sma_20", "sma_50"]
+    # Generate synthetic scenarios from seeds inside the isolated child process so the parent
+    # never materializes all scenarios at once and each seed is generated only once.
+    stress_config = {
+        "seeds": seeds,
+        "length": length,
+        "timeframe": timeframe,
+        "initial_capital": initial_capital,
+        "start_price": start_price,
+        "base_vol": base_vol,
+        "black_swan_prob": black_swan_prob,
+        "parabolic_prob": parabolic_prob,
+    }
     try:
-        outcome = run_strategy_isolated(strategy_code, [candles_from_frame(df, cols) for _, df in frames])
+        outcome = run_stress_strategy_isolated(strategy_code, stress_config)
     except StrategySandboxError as e:
         if e.kind == "runtime":
             raise RuntimeError(f"Strategy runtime error at row {e.index}: {e}") from None
         if e.kind == "missing":
             raise ValueError("Strategy code must define on_candle(...)") from None
         raise ValueError(f"Strategy error: {e}") from None
+
     strategy_params = outcome["params"]
-    actions_by_seed = {s: outcome["results"][n] for n, s in enumerate(seeds)}
-
-    results: List[ScenarioResult] = []
-    worst_by_dd: List[ScenarioResult] = []
-
-    for (gen, df), s in zip(frames, seeds):
-        gen = generate_synthetic_ohlcv(
-            seed=s,
-            length=length,
-            timeframe=timeframe,
-            start_price=start_price,
-            base_vol=base_vol,
-            black_swan_prob=black_swan_prob,
-            parabolic_prob=parabolic_prob,
+    results: List[ScenarioResult] = [
+        ScenarioResult(
+            seed=int(item["seed"]),
+            final_return=float(item["final_return"]),
+            max_drawdown=float(item["max_drawdown"]),
+            trades=int(item["trades"]),
+            meta=dict(item["meta"]),
         )
-        equity, trades = _compute_equity_curve(df, actions_by_seed[s], initial_capital=initial_capital)
-        fr = _final_return(equity, initial_capital)
-        dd = _max_drawdown(equity)
-        sr = ScenarioResult(seed=s, final_return=fr, max_drawdown=dd, trades=len(trades), meta=gen["meta"])
-        results.append(sr)
+        for item in outcome["scenario_summaries"]
+    ]
 
     # aggregate metrics
     returns = [r.final_return for r in results]
@@ -239,7 +227,7 @@ def run_synthetic_stress_test(
         df["rsi"] = ta.momentum.rsi(df["close"], window=14)
         df["sma_20"] = ta.trend.sma_indicator(df["close"], window=20)
         df["sma_50"] = ta.trend.sma_indicator(df["close"], window=50)
-        equity, trades_log = _compute_equity_curve(df, actions_by_seed[replay_seed], initial_capital=initial_capital)
+        equity, trades_log = _compute_equity_curve(df, outcome["worst_dd_actions"], initial_capital=initial_capital)
         eq_df = pd.DataFrame(
             {
                 "timestamp": df["timestamp"],

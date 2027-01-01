@@ -163,14 +163,14 @@ def test_allowed_imports_do_not_expose_formatter(engine, path, phase):
 @pytest.mark.parametrize("phase", ["top-level", "on_candle"])
 @pytest.mark.parametrize("exposure", ["module", "instance"])
 def test_library_guard_refuses_exposed_formatter(engine, monkeypatch, path, phase, exposure):
-    real_run = sb.subprocess.run
+    real_popen = sb.subprocess.Popen
 
     def launch(cmd, *args, **kwargs):
-        if isinstance(cmd, list) and len(cmd) == 3 and cmd[1] == "-I" and cmd[2].endswith("strategy_sandbox.py"):
+        if isinstance(cmd, list) and len(cmd) == 3 and cmd[1] == "-I" and cmd[2].endswith("_sandbox_runner.py"):
             cmd = [sys.executable, "-I", "-c", _EXPOSED_CHILD, cmd[2], exposure]
-        return real_run(cmd, *args, **kwargs)
+        return real_popen(cmd, *args, **kwargs)
 
-    monkeypatch.setattr(sb.subprocess, "run", launch)
+    monkeypatch.setattr(sb.subprocess, "Popen", launch)
 
     if exposure == "module":
         body = _body("import string as imported_string", "imported_string.Formatter()", ("string.Formatter is not safe",))

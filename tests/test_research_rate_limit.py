@@ -22,28 +22,42 @@ def call(name, args):
     return asyncio.run(go())
 
 
-def _exhaust(tool):
+def call_many(name, args, count):
+    from fastmcp import Client
+
+    from app.main import mcp
+
+    async def go():
+        out = []
+        async with Client(mcp) as client:
+            for _ in range(count):
+                result = await client.call_tool(name, args, raise_on_error=False)
+                out.append(json.loads(result.content[0].text))
+        return out
+
+    return asyncio.run(go())
+
+
+def test_backtest_tool_is_rate_limited(monkeypatch):
     global_container.rate_limiter = FixedWindowRateLimiter()
-    for _ in range(120):
-        global_container.rate_limiter.check(key=f"tool:{tool}", limit=120, window_seconds=60)
-
-
-def test_backtest_tool_is_rate_limited():
-    _exhaust("run_backtest_simulation")
+    monkeypatch.setattr(global_container.backtest_engine, "run", lambda *a, **k: {"ok": True})
     try:
-        body = call("run_backtest_simulation", {"strategy_code": HOLD, "symbol": "TEST"})
+        bodies = call_many("run_backtest_simulation", {"strategy_code": HOLD, "symbol": "TEST"}, 11)
     finally:
         global_container.rate_limiter = FixedWindowRateLimiter()
-    assert body["ok"] is False and body["error"]["code"] == "rate_limited", body
+    assert all(b["ok"] is True for b in bodies[:10]), bodies[:10]
+    assert bodies[10]["ok"] is False and bodies[10]["error"]["code"] == "rate_limited", bodies[10]
 
 
-def test_stress_tool_is_rate_limited():
-    _exhaust("run_synthetic_stress_test")
+def test_stress_tool_is_rate_limited(monkeypatch):
+    global_container.rate_limiter = FixedWindowRateLimiter()
+    monkeypatch.setattr("app.tools.research._run_stress", lambda **k: {"summary": {}})
     try:
-        body = call("run_synthetic_stress_test", {"strategy_code": HOLD, "config_json": "{}"})
+        bodies = call_many("run_synthetic_stress_test", {"strategy_code": HOLD, "config_json": "{}"}, 11)
     finally:
         global_container.rate_limiter = FixedWindowRateLimiter()
-    assert body["ok"] is False and body["error"]["code"] == "rate_limited", body
+    assert all(b["ok"] is True for b in bodies[:10]), bodies[:10]
+    assert bodies[10]["ok"] is False and bodies[10]["error"]["code"] == "rate_limited", bodies[10]
 
 
 def test_backtest_tool_runs_under_the_limit():

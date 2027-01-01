@@ -19,10 +19,31 @@ def _json_err(code: str, message: str, data: Dict[str, Any] | None = None) -> st
     return json.dumps(payload, indent=2, sort_keys=True)
 
 
-def _rate_limit(tool_name: str) -> Optional[str]:
-    # Shim to use the global rate limiter
+SANDBOX_RATE_LIMIT = 10
+SANDBOX_RATE_WINDOW_SECONDS = 60
+
+
+def _rate_limit_key(tool_name: str) -> str:
     try:
-        global_container.rate_limiter.check(key=f"tool:{tool_name}", limit=120, window_seconds=60)
+        from fastmcp.server.dependencies import get_context
+
+        ctx = get_context()
+        caller = getattr(ctx, "client_id", None) or getattr(ctx, "session_id", None)
+        if caller:
+            return f"tool:{tool_name}:caller:{caller}"
+    except Exception:  # noqa: BLE001
+        return f"tool:{tool_name}"
+    return f"tool:{tool_name}"
+
+
+def _rate_limit(tool_name: str) -> Optional[str]:
+    # Per-caller rate limit where MCP context exposes client/session id; falls back to global key.
+    try:
+        global_container.rate_limiter.check(
+            key=_rate_limit_key(tool_name),
+            limit=SANDBOX_RATE_LIMIT,
+            window_seconds=SANDBOX_RATE_WINDOW_SECONDS,
+        )
         return None
     except Exception as e:
         return _json_err("rate_limited", str(e))
